@@ -995,6 +995,6 @@ mod tests {
         });
         assert!(quit_called.load(std::sync::atomic::Ordering::Relaxed));
 
-        engine.send(Cmd::Shutdown);
+        engine.send(Cmd::Suspend);
     }
 }

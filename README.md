@@ -82,6 +82,8 @@ sudo pacman -U ./nyx-refrain-*.pkg.tar.zst    # Arch Linux
 
 **Settings** (the ⚙ in the top-right corner of the flyout on Windows, the tray menu on Linux): **Language**, **Send now playing**, **Allow receiver playback controls**, **Resume streaming on launch**, **Launch at login**; Windows also has **Use device loopback capture** and **Mute this PC while streaming** (on by default; not available with device loopback capture) and **While streaming, play through** (off by default): makes the chosen output the default output and the default communications output while streaming and switches each back afterwards. Pick one with no speakers (a monitor without speakers, VB-CABLE) to keep this PC silent, also with device loopback capture.
 
+On Windows, enable **Follow display power** to stop streaming when Windows turns the displays off and start streaming to the last selected speaker when they wake. Manual changes last until the next display power transition. Dimming, launching Nyx and enabling the option do not count as transitions. The option is off by default and works independently of **Resume streaming on launch**.
+
 ### Command line: `nyxr`
 
 ```bash

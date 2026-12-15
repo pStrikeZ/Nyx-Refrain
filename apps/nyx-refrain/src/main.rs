@@ -2,6 +2,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod autostart;
+#[cfg(windows)]
+mod display_power;
 mod engine;
 mod i18n;
 mod icons;

@@ -62,6 +62,10 @@ pub enum Key {
     SendNowPlaying,
     RemoteControl,
     ResumeOnLaunch,
+    #[cfg(windows)]
+    FollowDisplayPower,
+    #[cfg(windows)]
+    FollowDisplayPowerHint,
     CaptureModeEndpoint,
     CaptureModeEndpointHint,
     MuteLocal,
@@ -77,7 +81,7 @@ pub enum Key {
 
 impl Key {
     #[allow(dead_code)]
-    pub const ALL: [Key; 62] = [
+    pub const ALL: &[Key] = &[
         Key::AppName,
         Key::StateIdle,
         Key::StateConnecting,
@@ -129,6 +133,10 @@ impl Key {
         Key::SendNowPlaying,
         Key::RemoteControl,
         Key::ResumeOnLaunch,
+        #[cfg(windows)]
+        Key::FollowDisplayPower,
+        #[cfg(windows)]
+        Key::FollowDisplayPowerHint,
         Key::CaptureModeEndpoint,
         Key::CaptureModeEndpointHint,
         Key::MuteLocal,
@@ -287,6 +295,18 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
         (Lang::En, Key::RemoteControl) => "Allow receiver playback controls",
         (Lang::ZhCn, Key::ResumeOnLaunch) => "启动时恢复上次推流",
         (Lang::En, Key::ResumeOnLaunch) => "Resume streaming on launch",
+        #[cfg(windows)]
+        (Lang::ZhCn, Key::FollowDisplayPower) => "跟随显示器电源",
+        #[cfg(windows)]
+        (Lang::En, Key::FollowDisplayPower) => "Follow display power",
+        #[cfg(windows)]
+        (Lang::ZhCn, Key::FollowDisplayPowerHint) => {
+            "关屏时停止推流，亮屏时向上次选择的音箱推流。手动操作保持有效，直到下次关屏或亮屏。"
+        }
+        #[cfg(windows)]
+        (Lang::En, Key::FollowDisplayPowerHint) => {
+            "Stop when the display turns off and stream to the last selected speaker on wake. Manual changes last until the next transition."
+        }
 
         (Lang::ZhCn, Key::CaptureModeEndpoint) => "使用设备回环采集",
         (Lang::En, Key::CaptureModeEndpoint) => "Use device loopback capture",
@@ -475,7 +495,7 @@ mod tests {
 
     #[test]
     fn all_keys_have_translations() {
-        for &key in &Key::ALL {
+        for &key in Key::ALL {
             let zh = t(Lang::ZhCn, key);
             let en = t(Lang::En, key);
             assert!(!zh.is_empty(), "Empty zh-CN translation for {key:?}");

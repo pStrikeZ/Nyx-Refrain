@@ -373,7 +373,7 @@ async fn async_main() -> anyhow::Result<()> {
 
     // Clean shutdown: stop engine so the virtual sink is dropped and default sink restored.
     // Shutdown (not Stop) keeps the session to resume on next launch.
-    engine.send(Cmd::Shutdown);
+    engine.send(Cmd::Suspend);
     let start_wait = Instant::now();
     while engine.snapshot().state != State::Idle && start_wait.elapsed() < Duration::from_secs(2) {
         tokio::time::sleep(Duration::from_millis(50)).await;

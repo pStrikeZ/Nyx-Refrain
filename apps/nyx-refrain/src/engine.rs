@@ -51,8 +51,11 @@ pub enum Cmd {
     Start(StartParams),
     /// User stopped streaming (forgets the session to resume).
     Stop,
-    /// App is quitting: stop streaming but keep the session to resume on next launch.
-    Shutdown,
+    /// Quit or display off: stop without changing the manual launch preference.
+    Suspend,
+    /// Start the saved speaker on a new wake, independently of launch preferences.
+    #[cfg(windows)]
+    DisplayWake,
     SetVolume(f32),
     SetSendNowPlaying(bool),
     SetRemoteControl(bool),
@@ -249,12 +252,8 @@ fn resume_params(
         .as_ref()
         .and_then(|name| devices.iter().find(|d| &d.name == name).cloned());
     let device = discovered.or_else(|| {
-        let addr = s
-            .device_addr
-            .as_deref()?
-            .parse()
-            .ok()
-            .filter(|_| allow_addr)?;
+        let addr =
+            crate::tray_menu::parse_addr(s.device_addr.as_deref()?).filter(|_| allow_addr)?;
         Some(DeviceEntry {
             name: s.device_name.clone().unwrap_or_else(|| format!("{addr}")),
             addr,
@@ -734,14 +733,9 @@ async fn run(
                 let user_stop = matches!(cmd, Cmd::Stop);
                 match cmd {
                     Cmd::AttachSettings(s) => {
-                        let wants_resume = s
-                            .lock()
-                            .map(|s| {
-                                s.resume_on_launch
-                                    && s.was_streaming
-                                    && (s.device_name.is_some() || s.device_addr.is_some())
-                            })
-                            .unwrap_or(false);
+                        let wants_resume = s.lock().is_ok_and(|s| {
+                            s.resume_on_launch && s.was_streaming && s.has_saved_device()
+                        });
                         settings_ref = Some(s);
                         if wants_resume && running.is_none() && resume.is_none() {
                             resume = Some(Resume::new(Instant::now()));
@@ -750,6 +744,15 @@ async fn run(
                             // Not resuming: undo what an earlier run left in place.
                             set_local_mute(&mut local_mute, false, &settings_ref);
                             set_stream_output(&mut output_switch, None, &settings_ref);
+                        }
+                    }
+                    #[cfg(windows)]
+                    Cmd::DisplayWake => {
+                        let saved = settings_ref.as_ref()
+                            .is_some_and(|s| s.lock().is_ok_and(|s| s.has_saved_device()));
+                        if saved && running.is_none() && resume.is_none() {
+                            resume = Some(Resume::new(Instant::now()));
+                            set_state(&shared, &*notifier, State::Connecting);
                         }
                     }
                     Cmd::Start(p) => {
@@ -847,7 +850,7 @@ async fn run(
                             },
                         }
                     }
-                    Cmd::Stop | Cmd::Shutdown => {
+                    Cmd::Stop | Cmd::Suspend => {
                         if user_stop {
                             remember_streaming(&settings_ref, false);
                         }
@@ -1434,6 +1437,47 @@ mod tests {
         assert!((pct_to_db(50.0) + 15.0).abs() < 1e-6);
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn display_wake_and_suspend_preserve_launch_choice() {
+        use super::{Cmd, Shared, State, run};
+        use std::sync::{Arc, Mutex};
+
+        for was_streaming in [true, false] {
+            let settings = Arc::new(Mutex::new(crate::settings::Settings {
+                device_name: Some("Bedroom".into()),
+                resume_on_launch: false,
+                was_streaming,
+                ..Default::default()
+            }));
+            // Keep the immediate resume tick from starting network discovery.
+            let shared = Arc::new(Mutex::new(Shared {
+                discovering: true,
+                ..Default::default()
+            }));
+            let states = Arc::new(Mutex::new(Vec::new()));
+            let record = {
+                let shared = shared.clone();
+                let states = states.clone();
+                move || {
+                    states
+                        .lock()
+                        .unwrap()
+                        .push(shared.lock().unwrap().state.clone())
+                }
+            };
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(Cmd::AttachSettings(settings.clone())).unwrap();
+            tx.send(Cmd::DisplayWake).unwrap();
+            tx.send(Cmd::DisplayWake).unwrap();
+            tx.send(Cmd::Suspend).unwrap();
+            drop(tx);
+            run(rx, shared, Arc::new(record)).await;
+            assert_eq!(*states.lock().unwrap(), [State::Connecting, State::Idle]);
+            assert_eq!(settings.lock().unwrap().was_streaming, was_streaming);
+        }
+    }
+
     #[test]
     fn resume_prefers_discovered_device_then_saved_address() {
         use super::{DeviceEntry, resume_params};
@@ -1460,6 +1504,15 @@ mod tests {
         assert_eq!(p.device.name, "Living Room");
         assert_eq!(p.device.addr, "192.0.2.106:7000".parse().unwrap());
         assert_eq!(p.device.features, None);
+
+        let manual = crate::settings::Settings {
+            device_addr: Some("192.0.2.106".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resume_params(&manual, &[], true).unwrap().device.addr,
+            p.device.addr
+        );
 
         // Nothing saved: nothing to resume.
         let empty = crate::settings::Settings::default();
