@@ -112,6 +112,10 @@ pub struct Settings {
     pub switched_output: Option<SwitchedOutput>,
     /// Reconnect to the saved device on launch if the app last exited while streaming.
     pub resume_on_launch: bool,
+    /// Windows: stop when the display powers off and restart the last selected device when it
+    /// wakes. Dimming the display does not count as powering it off.
+    #[cfg(windows)]
+    pub follow_display_power: bool,
     /// Whether streaming was left on: set by Start, cleared only by an explicit Stop (quitting,
     /// logging out or shutting down while streaming keeps it set).
     pub was_streaming: bool,
@@ -134,12 +138,18 @@ impl Default for Settings {
             stream_output: None,
             switched_output: None,
             resume_on_launch: true,
+            #[cfg(windows)]
+            follow_display_power: false,
             was_streaming: false,
         }
     }
 }
 
 impl Settings {
+    pub fn has_saved_device(&self) -> bool {
+        self.device_name.is_some() || self.device_addr.is_some()
+    }
+
     fn path() -> std::path::PathBuf {
         // Tests drive code that saves (tray actions, the engine); keep them off the user's
         // real gui.toml.
@@ -194,6 +204,8 @@ mod tests {
                 to: "{0.0.0.00000000}.{acer}".into(),
             }),
             resume_on_launch: false,
+            #[cfg(windows)]
+            follow_display_power: true,
             was_streaming: true,
         };
         let text = toml::to_string_pretty(&s).unwrap();
@@ -219,6 +231,8 @@ mod tests {
         );
         assert_eq!(back.switched_output, s.switched_output);
         assert!(!back.resume_on_launch);
+        #[cfg(windows)]
+        assert!(back.follow_display_power);
         assert!(back.was_streaming);
 
         // Old gui.toml without language, send_now_playing or capture_mode must get the defaults
@@ -234,6 +248,8 @@ mod tests {
         assert!(partial.stream_output.is_none());
         assert!(partial.switched_output.is_none());
         assert!(partial.resume_on_launch);
+        #[cfg(windows)]
+        assert!(!partial.follow_display_power);
         assert!(!partial.was_streaming);
 
         // Explicit en
