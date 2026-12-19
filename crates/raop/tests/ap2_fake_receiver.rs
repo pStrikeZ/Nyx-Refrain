@@ -38,6 +38,10 @@ struct Observed {
     packets: Vec<Vec<u8>>,
     timing_reply_ok: bool,
     retransmit_matches: bool,
+    record_rtp_info: Option<String>,
+    first_sync: Option<Vec<u8>>,
+    record_at: Option<std::time::Instant>,
+    first_packet_at: Option<std::time::Instant>,
 }
 
 struct Req {
@@ -207,18 +211,29 @@ async fn fake_receiver_with_opts(
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let first_sync = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+    let first_packet_at = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
     {
+        let fpa = first_packet_at.clone();
         let a = audio.try_clone().unwrap();
         let c = collected.clone();
+        let fs = first_sync.clone();
         std::thread::spawn(move || {
             let mut b = [0u8; 2048];
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 // Only audio (RTP PT 0x60); sync packets share this port in the fake.
                 if let Ok((n, _)) = a.recv_from(&mut b) {
+                    if n == 20 && b[0] == 0x90 && b[1] == 0xd4 {
+                        fs.lock().unwrap().get_or_insert_with(|| b[..n].to_vec());
+                        continue;
+                    }
                     if n < 100 || b[1] & 0x7f != 0x60 {
                         continue;
                     }
+                    fpa.lock()
+                        .unwrap()
+                        .get_or_insert_with(std::time::Instant::now);
                     let mut v = c.lock().unwrap();
                     if v.len() < 60 {
                         v.push(b[..n].to_vec());
@@ -236,6 +251,7 @@ async fn fake_receiver_with_opts(
     let mut key = [0u8; 64];
     let (ev_tx, mut ev_rx) = mpsc::channel(1);
     let mut rbuf = [0u8; 8192];
+    let mut probe_started = false;
     loop {
         let n = sock.read(&mut rbuf).await.unwrap();
         if n == 0 {
@@ -352,6 +368,11 @@ async fn fake_receiver_with_opts(
                         response(&req, None)
                     }
                 }
+                ("RECORD", _) => {
+                    obs.record_rtp_info = req.rtp_info.clone();
+                    obs.record_at = Some(std::time::Instant::now());
+                    response(&req, None)
+                }
                 _ => response(&req, None),
             };
             let wire = match hap.as_mut() {
@@ -365,7 +386,9 @@ async fn fake_receiver_with_opts(
                     &hap::hkdf_expand(hap::CONTROL_SALT, hap::CONTROL_WRITE_INFO, &key),
                 ));
             }
-            if req.method == "FLUSH" {
+            // Audio starts after the stream SETUP: probe timing and retransmits then.
+            if req.method == "SETUP" && obs.client_control_port != 0 && !probe_started {
+                probe_started = true;
                 let (tport, cport, c, tx) = (
                     obs.client_timing_port,
                     obs.client_control_port,
@@ -373,7 +396,8 @@ async fn fake_receiver_with_opts(
                     probe_tx.clone(),
                 );
                 tokio::task::spawn_blocking(move || {
-                    std::thread::sleep(Duration::from_millis(400));
+                    // The audio starts 500 ms after RECORD.
+                    std::thread::sleep(Duration::from_millis(800));
                     let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
                     probe
                         .set_read_timeout(Some(Duration::from_millis(500)))
@@ -386,13 +410,13 @@ async fn fake_receiver_with_opts(
                     treq[3] = 7;
                     probe.send_to(&treq, ("127.0.0.1", tport)).unwrap();
                     let timing_ok = matches!(probe.recv_from(&mut b), Ok((32, _)) if b[1] == 0xd3);
-                    // Retransmit: ask for the 3rd packet we received.
-                    let wanted = c
-                        .lock()
-                        .unwrap()
-                        .get(2)
-                        .cloned()
-                        .expect("audio packets arrived");
+                    // Retransmit: ask for the 3rd packet we received. Sessions stopped before
+                    // the audio starts have none: no retransmit check then.
+                    let wanted = c.lock().unwrap().get(2).cloned();
+                    let Some(wanted) = wanted else {
+                        let _ = tx.blocking_send((timing_ok, false));
+                        return;
+                    };
                     let seq = u16::from_be_bytes([wanted[2], wanted[3]]);
                     let mut rreq = vec![0x80, 0xd5, 0x00, 0x01];
                     rreq.extend_from_slice(&seq.to_be_bytes());
@@ -417,6 +441,8 @@ async fn fake_receiver_with_opts(
                     obs.retransmit_matches = r;
                 }
                 obs.packets = collected.lock().unwrap().clone();
+                obs.first_sync = first_sync.lock().unwrap().clone();
+                obs.first_packet_at = *first_packet_at.lock().unwrap();
                 let _ = peer;
                 return obs;
             }
@@ -513,13 +539,60 @@ async fn ap2_sender_full_flow_against_fake_receiver() {
             "POST /pair-setup"
         ]
     );
-    for m in ["SETUP", "RECORD", "FLUSH", "TEARDOWN"] {
+    for m in ["SETUP", "RECORD", "TEARDOWN"] {
         assert!(
             obs.methods.iter().any(|x| x.starts_with(m)),
             "missing {m}: {:?}",
             obs.methods
         );
     }
+    // Receivers built on Apple's accessory SDK play only when RECORD comes before the stream
+    // SETUP (the second SETUP) and no FLUSH follows.
+    let setups: Vec<usize> = (0..obs.methods.len())
+        .filter(|&i| obs.methods[i].starts_with("SETUP"))
+        .collect();
+    let record = obs
+        .methods
+        .iter()
+        .position(|m| m.starts_with("RECORD"))
+        .unwrap();
+    assert_eq!(setups.len(), 2, "{:?}", obs.methods);
+    assert!(
+        setups[0] < record && record < setups[1],
+        "RECORD must come between the session and the stream SETUP: {:?}",
+        obs.methods
+    );
+    assert!(
+        !obs.methods.iter().any(|m| m.starts_with("FLUSH")),
+        "no FLUSH at start: {:?}",
+        obs.methods
+    );
+    // RECORD announces the first audio packet.
+    let first = &packets[0];
+    assert_eq!(first[1], 0xe0, "first audio packet carries the marker bit");
+    let seq = u16::from_be_bytes([first[2], first[3]]);
+    let rtptime = u32::from_be_bytes([first[4], first[5], first[6], first[7]]);
+    assert_eq!(
+        obs.record_rtp_info.as_deref(),
+        Some(format!("seq={seq};rtptime={rtptime}").as_str())
+    );
+    // The soundbar stayed silent when the audio came about 250 ms after RECORD.
+    let gap = obs.first_packet_at.unwrap() - obs.record_at.unwrap();
+    assert!(
+        gap >= Duration::from_millis(450),
+        "audio must start about 500 ms after RECORD, came after {gap:?}"
+    );
+    // The first sync packet maps "now" onto the same timeline: its rtptime is the first
+    // packet's, give or take the control thread's wake-up (under 100 ms).
+    let sync = obs
+        .first_sync
+        .as_ref()
+        .expect("first sync packet (0x90 0xd4)");
+    let sync_now = u32::from_be_bytes([sync[16], sync[17], sync[18], sync[19]]);
+    assert!(
+        sync_now.wrapping_sub(rtptime) < 4_410,
+        "sync rtptime {sync_now} must follow the first packet's {rtptime}"
+    );
     assert!(
         obs.event_reply_ok,
         "events channel request must be answered with 200"
@@ -714,7 +787,8 @@ async fn ap2_metadata_send_text_artwork_progress_and_error_handling() {
         .await
         .expect("send_progress succeeds");
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The audio starts 500 ms after RECORD.
+    tokio::time::sleep(Duration::from_millis(800)).await;
     session.feedback().await.unwrap();
     session.stop().await;
 
@@ -826,7 +900,7 @@ async fn ap2_late_metadata_response_does_not_desync_control_channel() {
 
 #[tokio::test]
 async fn ap2_initial_progress_default_false_and_opt_in_true() {
-    // 1. Default config: initial_progress is false, no progress before RECORD
+    // 1. Default config: initial_progress is false, no progress before the audio
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target: SocketAddr = listener.local_addr().unwrap();
@@ -849,19 +923,18 @@ async fn ap2_initial_progress_default_false_and_opt_in_true() {
         session.stop().await;
         let obs = recv.await.unwrap();
 
-        let record_pos = obs
+        let audio_pos = obs
             .methods
             .iter()
-            .position(|m| m.starts_with("RECORD"))
-            .expect("RECORD must be sent");
-        let pre_record_set_params = &obs.methods[..record_pos];
-        let pre_record_set_param_count = pre_record_set_params
+            .position(|m| m.starts_with("POST /feedback"))
+            .expect("startup ends with POST /feedback");
+        let pre_audio_set_param_count = obs.methods[..audio_pos]
             .iter()
             .filter(|m| m.starts_with("SET_PARAMETER"))
             .count();
         assert_eq!(
-            pre_record_set_param_count, 1,
-            "only volume SET_PARAMETER before RECORD by default"
+            pre_audio_set_param_count, 1,
+            "only volume SET_PARAMETER before the audio by default"
         );
         let has_progress = obs
             .set_parameter_requests
@@ -873,7 +946,7 @@ async fn ap2_initial_progress_default_false_and_opt_in_true() {
         );
     }
 
-    // 2. Opt-in: initial_progress is true, progress: is sent before RECORD
+    // 2. Opt-in: initial_progress is true, progress: is sent before the audio
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target: SocketAddr = listener.local_addr().unwrap();
@@ -893,25 +966,24 @@ async fn ap2_initial_progress_default_false_and_opt_in_true() {
         session.stop().await;
         let obs = recv.await.unwrap();
 
-        let record_pos = obs
+        let audio_pos = obs
             .methods
             .iter()
-            .position(|m| m.starts_with("RECORD"))
-            .expect("RECORD must be sent");
-        let pre_record_set_params = &obs.methods[..record_pos];
-        let pre_record_set_param_count = pre_record_set_params
+            .position(|m| m.starts_with("POST /feedback"))
+            .expect("startup ends with POST /feedback");
+        let pre_audio_set_param_count = obs.methods[..audio_pos]
             .iter()
             .filter(|m| m.starts_with("SET_PARAMETER"))
             .count();
         assert_eq!(
-            pre_record_set_param_count, 2,
-            "volume and progress SET_PARAMETER before RECORD when initial_progress is true"
+            pre_audio_set_param_count, 2,
+            "volume and progress SET_PARAMETER before the audio when initial_progress is true"
         );
         let progress_req = obs
             .set_parameter_requests
             .iter()
             .find(|r| r.body.starts_with(b"progress:"))
-            .expect("progress: SET_PARAMETER must be sent before RECORD");
+            .expect("progress: SET_PARAMETER must be sent before the audio");
         let text = String::from_utf8_lossy(&progress_req.body);
         assert!(
             text.starts_with("progress: "),

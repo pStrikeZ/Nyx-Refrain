@@ -107,7 +107,7 @@ enum Commands {
         #[arg(long, hide = true)]
         debug_stdin: bool,
 
-        /// AirPlay 2: send the placeholder `progress` (1 hour) before RECORD (opt-in escape hatch)
+        /// AirPlay 2: send the placeholder `progress` (1 hour) before the audio starts (opt-in escape hatch)
         #[arg(long)]
         initial_progress: bool,
 
@@ -214,7 +214,7 @@ enum Commands {
         #[arg(long)]
         stats: bool,
 
-        /// AirPlay 2: send the placeholder `progress` (1 hour) before RECORD (opt-in escape hatch)
+        /// AirPlay 2: send the placeholder `progress` (1 hour) before the audio starts (opt-in escape hatch)
         #[arg(long)]
         initial_progress: bool,
 
