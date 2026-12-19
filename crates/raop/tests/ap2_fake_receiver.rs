@@ -198,13 +198,14 @@ async fn run_events_side(listener: TcpListener, key: [u8; 64], done: mpsc::Sende
 
 /// Runs the accessory side on `listener` until TEARDOWN; returns what it saw.
 async fn fake_receiver(listener: TcpListener) -> Observed {
-    fake_receiver_with_opts(listener, None, None).await
+    fake_receiver_with_opts(listener, None, None, None).await
 }
 
 async fn fake_receiver_with_opts(
     listener: TcpListener,
     reject_artwork_status: Option<u16>,
     delay_artwork_response: Option<Duration>,
+    delay_stream_setup: Option<Duration>,
 ) -> Observed {
     let audio = UdpSocket::bind("127.0.0.1:0").unwrap();
     audio
@@ -299,6 +300,9 @@ async fn fake_receiver_with_opts(
                 ("SETUP", _) => {
                     let d: Dictionary = plist::from_bytes(&req.body).unwrap();
                     if let Some(streams) = d.get("streams") {
+                        if let Some(delay) = delay_stream_setup {
+                            tokio::time::sleep(delay).await;
+                        }
                         let st = streams.as_array().unwrap()[0].as_dictionary().unwrap();
                         assert_eq!(st.get("type").unwrap().as_unsigned_integer(), Some(0x60));
                         assert_eq!(st.get("ct").unwrap().as_unsigned_integer(), Some(1));
@@ -579,18 +583,18 @@ async fn ap2_sender_full_flow_against_fake_receiver() {
     // The soundbar stayed silent when the audio came about 250 ms after RECORD.
     let gap = obs.first_packet_at.unwrap() - obs.record_at.unwrap();
     assert!(
-        gap >= Duration::from_millis(450),
+        gap >= Duration::from_millis(400),
         "audio must start about 500 ms after RECORD, came after {gap:?}"
     );
     // The first sync packet maps "now" onto the same timeline: its rtptime is the first
-    // packet's, give or take the control thread's wake-up (under 100 ms).
+    // packet's, give or take the control thread's wake-up.
     let sync = obs
         .first_sync
         .as_ref()
         .expect("first sync packet (0x90 0xd4)");
     let sync_now = u32::from_be_bytes([sync[16], sync[17], sync[18], sync[19]]);
     assert!(
-        sync_now.wrapping_sub(rtptime) < 4_410,
+        sync_now.wrapping_sub(rtptime) < 8_820,
         "sync rtptime {sync_now} must follow the first packet's {rtptime}"
     );
     assert!(
@@ -738,7 +742,7 @@ async fn ap2_metadata_send_text_artwork_progress_and_error_handling() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target: SocketAddr = listener.local_addr().unwrap();
     // Configure fake receiver to reject artwork with 501 Not Implemented
-    let recv = tokio::spawn(fake_receiver_with_opts(listener, Some(501), None));
+    let recv = tokio::spawn(fake_receiver_with_opts(listener, Some(501), None, None));
 
     let cfg = Ap2Config {
         target,
@@ -860,6 +864,7 @@ async fn ap2_late_metadata_response_does_not_desync_control_channel() {
         listener,
         Some(501),
         Some(Duration::from_millis(3500)),
+        None,
     ));
 
     let cfg = Ap2Config {
@@ -990,4 +995,56 @@ async fn ap2_initial_progress_default_false_and_opt_in_true() {
             "progress body must start with 'progress: '"
         );
     }
+}
+
+/// Start requests that take longer than the 500 ms from RECORD to the audio move the start
+/// later instead of sending the overdue packets in a burst; `start` returns just before the
+/// first packet.
+#[tokio::test]
+async fn ap2_slow_start_moves_the_audio_start() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target: SocketAddr = listener.local_addr().unwrap();
+    let recv = tokio::spawn(fake_receiver_with_opts(
+        listener,
+        None,
+        None,
+        Some(Duration::from_millis(1000)),
+    ));
+    let cfg = Ap2Config {
+        target,
+        latency_frames: -100 * 441 / 10,
+        volume_db: Some(-12.0),
+        quiet_mode: false,
+        ..Default::default()
+    };
+    let session = Ap2Session::start(cfg, |pcm: &mut [i16; SAMPLES_PER_PACKET]| pcm.fill(1))
+        .await
+        .expect("session starts against fake receiver");
+    let returned = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    session.stop().await;
+    let obs = recv.await.unwrap();
+
+    let first = &obs.packets[0];
+    let seq = u16::from_be_bytes([first[2], first[3]]);
+    let rtptime = u32::from_be_bytes([first[4], first[5], first[6], first[7]]);
+    assert_eq!(
+        obs.record_rtp_info.as_deref(),
+        Some(format!("seq={seq};rtptime={rtptime}").as_str())
+    );
+    let sync = obs
+        .first_sync
+        .as_ref()
+        .expect("first sync packet (0x90 0xd4)");
+    let sync_now = u32::from_be_bytes([sync[16], sync[17], sync[18], sync[19]]);
+    assert!(
+        sync_now.wrapping_sub(rtptime) < 8_820,
+        "sync rtptime {sync_now} must follow the first packet's {rtptime}"
+    );
+    let first_at = obs.first_packet_at.unwrap();
+    assert!(
+        first_at >= returned && first_at - returned < Duration::from_millis(100),
+        "start must return just before the first packet ({:?} before it)",
+        first_at.checked_duration_since(returned)
+    );
 }

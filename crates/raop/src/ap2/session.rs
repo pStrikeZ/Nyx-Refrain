@@ -109,6 +109,11 @@ pub const LIVE_MAX_BUFFERED_PACKETS: usize = 6;
 
 /// Time from RECORD to the first audio packet (see the RECORD request in `Ap2Session::start`).
 const AUDIO_AFTER_RECORD: Duration = Duration::from_millis(500);
+/// Least time from the last start request to the first audio packet, when the requests took
+/// longer than `AUDIO_AFTER_RECORD`.
+const MIN_START_LEAD: Duration = Duration::from_millis(150);
+/// `Ap2Session::start` returns this long before the first audio packet is due.
+const RETURN_BEFORE_AUDIO: Duration = Duration::from_millis(40);
 
 /// Lowest sync latency accepted (verified clean in receiver testing).
 pub const MIN_SYNC_LATENCY_MS: i32 = -165;
@@ -790,12 +795,10 @@ impl Ap2Session {
         }
 
         // RECORD goes before the stream SETUP and carries the first packet's seq and rtptime,
-        // as iOS sends it. Receivers built on Apple's accessory SDK (seen on a Samsung
-        // soundbar, AirTunes/366) answer 200 to the other order, and to a FLUSH after it, but
-        // never play. HomePods (`skipRecord`) play with either.
-        // The audio starts AUDIO_AFTER_RECORD after RECORD, however long the requests in
-        // between take: that soundbar stayed silent when the audio came about 250 ms after
-        // RECORD (presumably it missed the announced first packet and kept waiting for it).
+        // as iOS sends it, with no FLUSH after it. A Samsung soundbar (Apple's accessory SDK,
+        // AirTunes/366) answered 200 to the old order but never played; HomePods (`skipRecord`)
+        // play with either. That soundbar also stayed silent when the audio came about 250 ms
+        // after RECORD, hence AUDIO_AFTER_RECORD. See "Session start" in AGENTS.md.
         let seq0: u16 = rand::random();
         let start_at = Instant::now() + AUDIO_AFTER_RECORD;
         let rtp0 = clock.rtp_ts(start_at);
@@ -894,6 +897,27 @@ impl Ap2Session {
             .await?;
         }
         conn.request(false, "POST", "/feedback", &[], None).await?;
+
+        // Slow answers: rather than send the overdue packets in a burst, move the start later
+        // and keep the rtptime announced in RECORD for the first packet. The NTP timeline, which
+        // the timing responder already uses, stays the same.
+        let min_start = Instant::now() + MIN_START_LEAD;
+        let (start_at, clock) = if start_at < min_start {
+            (
+                min_start,
+                Clock::new(min_start, clock.ntp_at(min_start), rtp0),
+            )
+        } else {
+            (start_at, clock)
+        };
+        // Return shortly before the first packet: callers start feeding live audio then, and a
+        // stop never waits for the audio thread's first deadline.
+        tokio::time::sleep_until(tokio::time::Instant::from_std(
+            start_at
+                .checked_sub(RETURN_BEFORE_AUDIO)
+                .unwrap_or(start_at),
+        ))
+        .await;
 
         // Control: sync packets once per second (first with extension bit), count inbound.
         {
@@ -1001,6 +1025,9 @@ impl Ap2Session {
                         let now = Instant::now();
                         if send_at > now {
                             pipeline::wait_until(send_at);
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
                         }
                         source(&mut pcm);
                         guard.process_s16(&mut pcm);

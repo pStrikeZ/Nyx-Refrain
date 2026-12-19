@@ -44,8 +44,8 @@ Never stream to a real receiver from tests. Use these instead:
 ### Session start
 
 - RECORD goes right after the session SETUP and the events connection, before the stream SETUP, with `RTP-Info: seq=…;rtptime=…` of the first audio packet. No FLUSH at start. iOS uses this order.
-- The first audio packet goes out 500 ms after RECORD, however long the requests in between take. The soundbar below stayed silent when it came about 250 ms after RECORD.
-- Receivers built on Apple's accessory SDK (seen on a Samsung soundbar: `sdk: AirPlay;2.0.9`, AirTunes/366) answer 200 to every request of the old order (stream SETUP, RECORD, FLUSH) but never play and send nothing on the control port. Silent too: an empty early RECORD followed by FLUSH, and RECORD after the stream SETUP without FLUSH. With the order above, the same soundbar plays with NTP timing, PCM and a -100 ms sync latency.
+- The first audio packet is due 500 ms after RECORD (nominally; `prefill_ms` sends it earlier). If the requests in between take longer, the start moves to 150 ms after the last one and the RTP timeline is rebased, so the first packet keeps the announced rtptime. `Ap2Session::start` returns 40 ms before the first packet is due.
+- Tested on one Samsung soundbar (Apple's accessory SDK: `sdk: AirPlay;2.0.9`, AirTunes/366). With the old order (stream SETUP, volume, RECORD, FLUSH) it answered 200 to everything but never played and sent nothing on the control port. Also silent: an empty RECORD before the stream SETUP followed by FLUSH; RECORD with RTP-Info after the stream SETUP without FLUSH; the order above with the audio about 250 ms after RECORD. It plays with the order above, PCM, NTP timing and a -100 ms sync latency. Other receivers built on that SDK may behave the same; untested.
 - HomePods answer the session SETUP with `skipRecord` and play with either order.
 
 ### Now playing
