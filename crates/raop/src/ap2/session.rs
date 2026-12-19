@@ -2,8 +2,8 @@
 //!
 //! The request sequence mirrors an AirPlay 2 sender session verified against tvOS:
 //! GET /info → POST /pair-pin-start → POST /pair-setup (M1, M3) → [HAP encryption on]
-//! → SETUP (session, bplist) → events channel → SETUP (stream, bplist)
-//! → SET_PARAMETER volume → SET_PARAMETER progress → RECORD → POST /feedback → FLUSH
+//! → SETUP (session, bplist) → events channel → RECORD (RTP-Info) → SETUP (stream, bplist)
+//! → SET_PARAMETER volume → SET_PARAMETER progress → POST /feedback
 //! → audio (+ sync / timing) … → TEARDOWN.
 //! Source for field names/values: pyatv/protocols/raop/protocols/airplayv2.py (MIT).
 
@@ -96,9 +96,9 @@ pub struct Ap2Config {
     /// quiet violations).
     pub quiet_mode: bool,
     pub transcript: Option<PathBuf>,
-    /// Send a placeholder `progress: rtp0/rtp0/rtp0+1h` before RECORD (opt-in escape hatch).
-    /// Default `false`. When enabled, receivers show a one-hour progress bar until real progress
-    /// (with a known duration) arrives.
+    /// Send a placeholder `progress: rtp0/rtp0/rtp0+1h` before the audio starts (opt-in escape
+    /// hatch). Default `false`. When enabled, receivers show a one-hour progress bar until real
+    /// progress (with a known duration) arrives.
     pub initial_progress: bool,
 }
 
@@ -106,6 +106,14 @@ pub struct Ap2Config {
 /// dropped (6 packets ≈ 48 ms; the pipeline steers the fill to 3, WASAPI delivers ~10 ms
 /// chunks ≈ 1.25 packets, so normal peaks stay below the cap).
 pub const LIVE_MAX_BUFFERED_PACKETS: usize = 6;
+
+/// Time from RECORD to the first audio packet (see the RECORD request in `Ap2Session::start`).
+const AUDIO_AFTER_RECORD: Duration = Duration::from_millis(500);
+/// Least time from the last start request to the first audio packet, when the requests took
+/// longer than `AUDIO_AFTER_RECORD`.
+const MIN_START_LEAD: Duration = Duration::from_millis(150);
+/// `Ap2Session::start` returns this long before the first audio packet is due.
+const RETURN_BEFORE_AUDIO: Duration = Duration::from_millis(40);
 
 /// Lowest sync latency accepted (verified clean in receiver testing).
 pub const MIN_SYNC_LATENCY_MS: i32 = -165;
@@ -786,6 +794,27 @@ impl Ap2Session {
             }
         }
 
+        // RECORD goes before the stream SETUP and carries the first packet's seq and rtptime,
+        // as iOS sends it, with no FLUSH after it. A Samsung soundbar (Apple's accessory SDK,
+        // AirTunes/366) answered 200 to the old order but never played; HomePods (`skipRecord`)
+        // play with either. That soundbar also stayed silent when the audio came about 250 ms
+        // after RECORD, hence AUDIO_AFTER_RECORD. See "Session start" in AGENTS.md.
+        let seq0: u16 = rand::random();
+        let start_at = Instant::now() + AUDIO_AFTER_RECORD;
+        let rtp0 = clock.rtp_ts(start_at);
+        conn.request(
+            false,
+            "RECORD",
+            &uri,
+            &[
+                ("X-Apple-ProtocolVersion", "1".into()),
+                ("Range", "npt=0-".into()),
+                ("RTP-Info", format!("seq={seq0};rtptime={rtp0}")),
+            ],
+            None,
+        )
+        .await?;
+
         // SETUP #2 (realtime audio stream).
         let shk: [u8; 32] = rand::random();
         let mut s = Dictionary::new();
@@ -835,11 +864,6 @@ impl Ap2Session {
         let remote_audio = SocketAddr::new(cfg.target.ip(), data_port);
         let remote_ctrl = SocketAddr::new(cfg.target.ip(), remote_control);
 
-        let seq0: u16 = rand::random();
-        let start_at = Instant::now() + Duration::from_millis(150);
-        let rtp0 = clock.rtp_ts(start_at);
-        let rtp_info = format!("seq={seq0};rtptime={rtp0}");
-
         let volume_db = if cfg.quiet_mode {
             Some(-144.0)
         } else {
@@ -872,20 +896,28 @@ impl Ap2Session {
             )
             .await?;
         }
-        conn.request(false, "RECORD", &uri, &[], None).await?;
         conn.request(false, "POST", "/feedback", &[], None).await?;
-        conn.request(
-            false,
-            "FLUSH",
-            &uri,
-            &[
-                ("Range", "npt=0-".into()),
-                ("Session", "0".into()),
-                ("RTP-Info", rtp_info),
-            ],
-            None,
-        )
-        .await?;
+
+        // Slow answers: rather than send the overdue packets in a burst, move the start later
+        // and keep the rtptime announced in RECORD for the first packet. The NTP timeline, which
+        // the timing responder already uses, stays the same.
+        let min_start = Instant::now() + MIN_START_LEAD;
+        let (start_at, clock) = if start_at < min_start {
+            (
+                min_start,
+                Clock::new(min_start, clock.ntp_at(min_start), rtp0),
+            )
+        } else {
+            (start_at, clock)
+        };
+        // Return shortly before the first packet: callers start feeding live audio then, and a
+        // stop never waits for the audio thread's first deadline.
+        tokio::time::sleep_until(tokio::time::Instant::from_std(
+            start_at
+                .checked_sub(RETURN_BEFORE_AUDIO)
+                .unwrap_or(start_at),
+        ))
+        .await;
 
         // Control: sync packets once per second (first with extension bit), count inbound.
         {
@@ -993,6 +1025,9 @@ impl Ap2Session {
                         let now = Instant::now();
                         if send_at > now {
                             pipeline::wait_until(send_at);
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
                         }
                         source(&mut pcm);
                         guard.process_s16(&mut pcm);

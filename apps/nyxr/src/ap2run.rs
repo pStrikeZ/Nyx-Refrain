@@ -66,7 +66,7 @@ pub struct Ap2Run {
     /// Experiment hook: AP2 requests typed on stdin (`--debug-stdin`).
     pub debug_stdin: bool,
     pub features: Option<String>,
-    /// Send the placeholder `progress` before RECORD (see `Ap2Config::initial_progress`).
+    /// Send the placeholder `progress` before the audio starts (see `Ap2Config::initial_progress`).
     pub initial_progress: bool,
     /// Fixed track info (title, artist, album) sent once after the session starts.
     pub static_track: Option<raop::ap2::metadata::TrackInfo>,

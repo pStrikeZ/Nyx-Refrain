@@ -41,12 +41,19 @@ Never stream to a real receiver from tests. Use these instead:
 
 ## What the code relies on (measured on HomePods)
 
+### Session start
+
+- RECORD goes right after the session SETUP and the events connection, before the stream SETUP, with `RTP-Info: seq=…;rtptime=…` of the first audio packet. No FLUSH at start. iOS uses this order.
+- The first audio packet is due 500 ms after RECORD (nominally; `prefill_ms` sends it earlier). If the requests in between take longer, the start moves to 150 ms after the last one and the RTP timeline is rebased, so the first packet keeps the announced rtptime. `Ap2Session::start` returns 40 ms before the first packet is due.
+- Tested on one Samsung soundbar (Apple's accessory SDK: `sdk: AirPlay;2.0.9`, AirTunes/366). With the old order (stream SETUP, volume, RECORD, FLUSH) it answered 200 to everything but never played and sent nothing on the control port. Also silent: an empty RECORD before the stream SETUP followed by FLUSH; RECORD with RTP-Info after the stream SETUP without FLUSH; the order above with the audio about 250 ms after RECORD. It plays with the order above, PCM, NTP timing and a -100 ms sync latency. Other receivers built on that SDK may behave the same; untested.
+- HomePods answer the session SETUP with `skipRecord` and play with either order.
+
 ### Now playing
 
 - Track info goes in `SET_PARAMETER` over the HAP-encrypted RTSP connection (DMAP text, artwork), each with `RTP-Info: rtptime=`.
 - **Artwork first, then text.** Text first makes the HomePod switch artwork IDs at once, and Home Assistant fetches the old image and never refreshes.
 - No progress is sent: few players report a duration, and a progress bar left behind could not be cleared (zero-length progress and FLUSH both fail). `Ap2Session::send_progress` and its tests are kept.
-- No placeholder progress before RECORD (`Ap2Config::initial_progress` is false), else players without a duration show a one-hour bar.
+- No placeholder progress before the audio starts (`Ap2Config::initial_progress` is false), else players without a duration show a one-hour bar.
 - Placeholder info: title "Nyx Refrain", the computer's name as artist, `assets/artwork/placeholder-cover.jpg` (a different JPEG comment each time).
 - Artwork is read up to 16 MiB; anything over 1000×1000 or 1 MiB is scaled to a 1000 px JPEG.
 - Control requests only time out their wait for a response; a request is always written whole (half a HAP frame ruins the session), and late responses are dropped by CSeq.
